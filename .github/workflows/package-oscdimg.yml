@@ -1,0 +1,306 @@
+name: Package oscdimg from Windows ADK
+
+on:
+  workflow_dispatch:
+    inputs:
+      adk_channel:
+        description: "ADK version"
+        type: choice
+        required: true
+        default: "26100"
+        options:
+          - "26100"
+          - "28000-arm64"
+      apply_adk_patch:
+        description: "Apply Microsoft ADK servicing patch"
+        type: boolean
+        required: true
+        default: true
+
+  push:
+    paths:
+      - ".github/workflows/package-oscdimg.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  package-oscdimg:
+    name: Package oscdimg on ${{ matrix.runner }}
+    runs-on: ${{ matrix.runner }}
+
+    strategy:
+      fail-fast: false
+      matrix:
+        runner:
+          - windows-2025
+          - windows-2022
+
+    steps:
+      - name: Select ADK download
+        id: adk
+        shell: pwsh
+        run: |
+          $selected = '${{ inputs.adk_channel }}'
+          if ([string]::IsNullOrWhiteSpace($selected)) {
+            $selected = '26100'
+          }
+
+          $map = @{
+            '26100' = @{
+              Url      = 'https://go.microsoft.com/fwlink/?linkid=2289980'
+              PatchUrl = 'https://aka.ms/Windows_ADK_10.1.26100.2454_Update_KB5079391.zip'
+              Label    = 'adk-10.1.26100.2454'
+            }
+            '28000-arm64' = @{
+              Url      = 'https://go.microsoft.com/fwlink/?linkid=2337875'
+              PatchUrl = 'https://aka.ms/Windows_ADK_10.1.28000.1_Update_KB5079489.zip'
+              Label    = 'adk-10.1.28000.1-arm64-26h1'
+            }
+          }
+
+          if (-not $map.ContainsKey($selected)) {
+            throw "Unknown ADK channel: $selected"
+          }
+
+          $adk = $map[$selected]
+
+          "url=$($adk.Url)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "patch_url=$($adk.PatchUrl)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "label=$($adk.Label)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Download ADK web installer
+        shell: pwsh
+        run: |
+          $adkSetup = Join-Path $env:RUNNER_TEMP 'adksetup.exe'
+          Invoke-WebRequest `
+            -Uri '${{ steps.adk.outputs.url }}' `
+            -OutFile $adkSetup `
+            -UseBasicParsing
+
+          if (-not (Test-Path $adkSetup)) {
+            throw "ADK setup was not downloaded."
+          }
+
+          Get-Item $adkSetup | Format-List FullName, Length
+
+      - name: Install ADK Deployment Tools only
+        id: install
+        shell: pwsh
+        run: |
+          $adkSetup = Join-Path $env:RUNNER_TEMP 'adksetup.exe'
+          $installRoot = Join-Path $env:RUNNER_TEMP 'ADK'
+
+          $arguments = @(
+            '/quiet',
+            '/norestart',
+            '/installpath', $installRoot,
+            '/features', 'OptionId.DeploymentTools'
+          )
+
+          $process = Start-Process `
+            -FilePath $adkSetup `
+            -ArgumentList $arguments `
+            -Wait `
+            -PassThru
+
+          if (@(0, 3010) -notcontains $process.ExitCode) {
+            throw "ADK installation failed with exit code $($process.ExitCode)."
+          }
+
+          $deploymentTools = Join-Path $installRoot 'Assessment and Deployment Kit\Deployment Tools'
+          if (-not (Test-Path $deploymentTools)) {
+            throw "Deployment Tools directory not found: $deploymentTools"
+          }
+
+          "install_root=$installRoot" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "deployment_tools=$deploymentTools" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Apply ADK servicing patch
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.apply_adk_patch }}
+        shell: pwsh
+        run: |
+          $patchUrl = '${{ steps.adk.outputs.patch_url }}'
+          if ([string]::IsNullOrWhiteSpace($patchUrl)) {
+            Write-Host "No ADK patch URL configured."
+            exit 0
+          }
+
+          $patchZip = Join-Path $env:RUNNER_TEMP 'adk-patch.zip'
+          $patchDir = Join-Path $env:RUNNER_TEMP 'adk-patch'
+
+          Invoke-WebRequest `
+            -Uri $patchUrl `
+            -OutFile $patchZip `
+            -UseBasicParsing
+
+          Expand-Archive `
+            -Path $patchZip `
+            -DestinationPath $patchDir `
+            -Force
+
+          $mspFiles = Get-ChildItem -Path $patchDir -Recurse -File -Filter '*.msp'
+          if (-not $mspFiles) {
+            throw "No .msp files found in ADK patch archive."
+          }
+
+          foreach ($msp in $mspFiles) {
+            $logFile = Join-Path $env:RUNNER_TEMP "msiexec-$($msp.BaseName).log"
+
+            $arguments = @(
+              '/qn',
+              '/norestart',
+              '/p', $msp.FullName,
+              '/l*v', $logFile
+            )
+
+            $process = Start-Process `
+              -FilePath 'msiexec.exe' `
+              -ArgumentList $arguments `
+              -Wait `
+              -PassThru
+
+            if (@(0, 3010, 1641) -notcontains $process.ExitCode) {
+              throw "MSP patch failed: $($msp.FullName), exit code $($process.ExitCode). See log: $logFile"
+            }
+          }
+
+      - name: Collect oscdimg files
+        id: collect
+        shell: pwsh
+        run: |
+          $deploymentTools = '${{ steps.install.outputs.deployment_tools }}'
+          $outRoot = Join-Path $env:GITHUB_WORKSPACE 'oscdimg-artifact'
+
+          if (Test-Path $outRoot) {
+            Remove-Item -Path $outRoot -Recurse -Force
+          }
+
+          New-Item -ItemType Directory -Path $outRoot -Force | Out-Null
+
+          $wantedFiles = @(
+            'oscdimg.exe',
+            'etfsboot.com',
+            'efisys.bin',
+            'efisys_noprompt.bin'
+          )
+
+          $platformNames = @(
+            'amd64',
+            'x86',
+            'arm64'
+          )
+
+          $foundFiles = Get-ChildItem -Path $deploymentTools -Recurse -File |
+            Where-Object { $wantedFiles -contains $_.Name.ToLowerInvariant() }
+
+          if (-not $foundFiles) {
+            throw "No oscdimg-related files found below: $deploymentTools"
+          }
+
+          $manifestFiles = @()
+
+          foreach ($file in $foundFiles) {
+            $parts = $file.FullName -split '[\\/]'
+
+            $platform = $parts |
+              Where-Object { $platformNames -contains $_.ToLowerInvariant() } |
+              Select-Object -First 1
+
+            if ([string]::IsNullOrWhiteSpace($platform)) {
+              $platform = 'unknown'
+            }
+
+            $platform = $platform.ToLowerInvariant()
+
+            $destDir = Join-Path $outRoot $platform
+            New-Item -ItemType Directory -Path $destDir -Force | Out-Null
+
+            $destFile = Join-Path $destDir $file.Name
+            Copy-Item -Path $file.FullName -Destination $destFile -Force
+
+            $hash = Get-FileHash -Path $destFile -Algorithm SHA256
+
+            $manifestFiles += [pscustomobject]@{
+              platform = $platform
+              name     = $file.Name
+              source   = $file.FullName
+              artifact = $destFile.Substring($outRoot.Length + 1) -replace '\\', '/'
+              sha256   = $hash.Hash.ToLowerInvariant()
+              bytes    = (Get-Item $destFile).Length
+            }
+          }
+
+          foreach ($required in @('oscdimg.exe', 'etfsboot.com', 'efisys.bin')) {
+            $exists = Get-ChildItem -Path $outRoot -Recurse -File -Filter $required
+            if (-not $exists) {
+              throw "Required file missing in artifact: $required"
+            }
+          }
+
+          $readme = @"
+          oscdimg package extracted from Microsoft Windows ADK Deployment Tools.
+
+          Typical BIOS + UEFI ISO example:
+
+            .\amd64\oscdimg.exe -m -o -u2 -udfver102 -bootdata:2#p0,e,b.\amd64\etfsboot.com#pEF,e,b.\amd64\efisys.bin C:\iso-root C:\out\custom.iso
+
+          Files:
+            oscdimg.exe       ISO creation tool
+            etfsboot.com      BIOS / El Torito boot image
+            efisys.bin        UEFI boot image
+            efisys_noprompt.bin optional UEFI boot image without "press any key" prompt, if present
+
+          Notes:
+            - This artifact is intended for internal build/release use.
+            - Check Microsoft licensing before redistributing these binaries publicly.
+            - Use the platform folder matching your target/tooling setup.
+          "@
+
+          Set-Content `
+            -Path (Join-Path $outRoot 'README.txt') `
+            -Value $readme `
+            -Encoding UTF8
+
+          $manifest = [pscustomobject]@{
+            generated_utc     = (Get-Date).ToUniversalTime().ToString('o')
+            github_repository = $env:GITHUB_REPOSITORY
+            github_run_id     = $env:GITHUB_RUN_ID
+            runner_os         = $env:RUNNER_OS
+            runner_arch       = $env:RUNNER_ARCH
+            runner_image_os   = $env:ImageOS
+            runner_image_ver  = $env:ImageVersion
+            adk_label         = '${{ steps.adk.outputs.label }}'
+            files             = $manifestFiles
+          }
+
+          $manifest |
+            ConvertTo-Json -Depth 10 |
+            Set-Content -Path (Join-Path $outRoot 'manifest.json') -Encoding UTF8
+
+          Push-Location $outRoot
+          Get-ChildItem -Path . -Recurse -File |
+            Where-Object { $_.Name -ne 'SHA256SUMS.txt' } |
+            Sort-Object FullName |
+            ForEach-Object {
+              $hash = Get-FileHash -Path $_.FullName -Algorithm SHA256
+              $relative = $_.FullName.Substring($outRoot.Length + 1) -replace '\\', '/'
+              '{0}  {1}' -f $hash.Hash.ToLowerInvariant(), $relative
+            } |
+            Set-Content -Path (Join-Path $outRoot 'SHA256SUMS.txt') -Encoding ASCII
+          Pop-Location
+
+          Get-ChildItem -Path $outRoot -Recurse -File |
+            Sort-Object FullName |
+            Format-Table FullName, Length -AutoSize
+
+          "artifact_path=$outRoot" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Upload oscdimg artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: oscdimg-${{ steps.adk.outputs.label }}-${{ matrix.runner }}
+          path: ${{ steps.collect.outputs.artifact_path }}
+          if-no-files-found: error
+          retention-days: 30
+          overwrite: true
