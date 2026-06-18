@@ -36,45 +36,60 @@ jobs:
           - windows-2022
           - windows-2025
           # Optional, only for public repositories:
-          # - windows-11-arm
+          - windows-11-arm
 
     env:
       ADK_INSTALL_ROOT: C:\Program Files (x86)\Windows Kits\10
-      ARTIFACT_ROOT: ${{ github.workspace }}\oscdimg-artifact
-      ADK_LOG_ROOT: ${{ runner.temp }}\adk-logs
 
     steps:
+      - name: Initialize workflow paths
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+      
+          $artifactRoot = Join-Path $env:GITHUB_WORKSPACE 'oscdimg-artifact'
+          $adkLogRoot   = Join-Path $env:RUNNER_TEMP 'adk-logs'
+      
+          New-Item -ItemType Directory -Path $artifactRoot -Force | Out-Null
+          New-Item -ItemType Directory -Path $adkLogRoot -Force | Out-Null
+      
+          "ARTIFACT_ROOT=$artifactRoot" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "ADK_LOG_ROOT=$adkLogRoot"     | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+      
+          Write-Host "ARTIFACT_ROOT=$artifactRoot"
+          Write-Host "ADK_LOG_ROOT=$adkLogRoot"
+        
       - name: Select ADK download
         id: adk
         shell: pwsh
         run: |
-          $channel = '${{ inputs.adk_channel }}'
-          if ([string]::IsNullOrWhiteSpace($channel)) {
-            $channel = '26100'
-          }
-
-          $map = @{
-            '26100' = @{
-              Url      = 'https://go.microsoft.com/fwlink/?linkid=2289980'
-              PatchUrl = 'https://aka.ms/Windows_ADK_10.1.26100.2454_Update_KB5079391.zip'
-              Label    = 'adk-10.1.26100.2454'
+            $channel = '${{ inputs.adk_channel }}'
+            if ([string]::IsNullOrWhiteSpace($channel)) {
+              $channel = '26100'
             }
-            '28000-arm64' = @{
-              Url      = 'https://go.microsoft.com/fwlink/?linkid=2337875'
-              PatchUrl = 'https://aka.ms/Windows_ADK_10.1.28000.1_Update_KB5079489.zip'
-              Label    = 'adk-10.1.28000.1-arm64'
+  
+            $map = @{
+              '26100' = @{
+                Url      = 'https://go.microsoft.com/fwlink/?linkid=2289980'
+                PatchUrl = 'https://aka.ms/Windows_ADK_10.1.26100.2454_Update_KB5079391.zip'
+                Label    = 'adk-10.1.26100.2454'
+              }
+              '28000-arm64' = @{
+                Url      = 'https://go.microsoft.com/fwlink/?linkid=2337875'
+                PatchUrl = 'https://aka.ms/Windows_ADK_10.1.28000.1_Update_KB5079489.zip'
+                Label    = 'adk-10.1.28000.1-arm64'
+              }
             }
-          }
-
-          if (-not $map.ContainsKey($channel)) {
-            throw "Unknown ADK channel: $channel"
-          }
-
-          $selected = $map[$channel]
-
-          "url=$($selected.Url)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          "patch_url=$($selected.PatchUrl)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          "label=$($selected.Label)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+  
+            if (-not $map.ContainsKey($channel)) {
+              throw "Unknown ADK channel: $channel"
+            }
+  
+            $selected = $map[$channel]
+  
+            "url=$($selected.Url)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+            "patch_url=$($selected.PatchUrl)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+            "label=$($selected.Label)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
       - name: Prepare directories
         shell: pwsh
