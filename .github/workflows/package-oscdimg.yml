@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       adk_channel:
-        description: "ADK version"
+        description: "ADK channel"
         type: choice
         required: true
         default: "26100"
@@ -12,10 +12,10 @@ on:
           - "26100"
           - "28000-arm64"
       apply_adk_patch:
-        description: "Apply Microsoft ADK servicing patch"
+        description: "Apply Microsoft ADK servicing patch after install"
         type: boolean
         required: true
-        default: true
+        default: false
 
   push:
     paths:
@@ -33,17 +33,24 @@ jobs:
       fail-fast: false
       matrix:
         runner:
-          - windows-2025
           - windows-2022
+          - windows-2025
+          # Optional, only for public repositories:
+          # - windows-11-arm
+
+    env:
+      ADK_INSTALL_ROOT: C:\Program Files (x86)\Windows Kits\10
+      ARTIFACT_ROOT: ${{ github.workspace }}\oscdimg-artifact
+      ADK_LOG_ROOT: ${{ runner.temp }}\adk-logs
 
     steps:
       - name: Select ADK download
         id: adk
         shell: pwsh
         run: |
-          $selected = '${{ inputs.adk_channel }}'
-          if ([string]::IsNullOrWhiteSpace($selected)) {
-            $selected = '26100'
+          $channel = '${{ inputs.adk_channel }}'
+          if ([string]::IsNullOrWhiteSpace($channel)) {
+            $channel = '26100'
           }
 
           $map = @{
@@ -55,24 +62,34 @@ jobs:
             '28000-arm64' = @{
               Url      = 'https://go.microsoft.com/fwlink/?linkid=2337875'
               PatchUrl = 'https://aka.ms/Windows_ADK_10.1.28000.1_Update_KB5079489.zip'
-              Label    = 'adk-10.1.28000.1-arm64-26h1'
+              Label    = 'adk-10.1.28000.1-arm64'
             }
           }
 
-          if (-not $map.ContainsKey($selected)) {
-            throw "Unknown ADK channel: $selected"
+          if (-not $map.ContainsKey($channel)) {
+            throw "Unknown ADK channel: $channel"
           }
 
-          $adk = $map[$selected]
+          $selected = $map[$channel]
 
-          "url=$($adk.Url)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          "patch_url=$($adk.PatchUrl)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          "label=$($adk.Label)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "url=$($selected.Url)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "patch_url=$($selected.PatchUrl)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "label=$($selected.Label)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Prepare directories
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path $env:ADK_LOG_ROOT -Force | Out-Null
+          New-Item -ItemType Directory -Path $env:ADK_INSTALL_ROOT -Force | Out-Null
 
       - name: Download ADK web installer
         shell: pwsh
         run: |
+          $ProgressPreference = 'SilentlyContinue'
+          [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+
           $adkSetup = Join-Path $env:RUNNER_TEMP 'adksetup.exe'
+
           Invoke-WebRequest `
             -Uri '${{ steps.adk.outputs.url }}' `
             -OutFile $adkSetup `
@@ -88,41 +105,171 @@ jobs:
         id: install
         shell: pwsh
         run: |
-          $adkSetup = Join-Path $env:RUNNER_TEMP 'adksetup.exe'
-          $installRoot = Join-Path $env:RUNNER_TEMP 'ADK'
+          $ErrorActionPreference = 'Stop'
 
-          $arguments = @(
+          $adkSetup = Join-Path $env:RUNNER_TEMP 'adksetup.exe'
+          $deploymentTools = Join-Path $env:ADK_INSTALL_ROOT 'Assessment and Deployment Kit\Deployment Tools'
+
+          function Show-LogTail {
+            param(
+              [Parameter(Mandatory = $true)]
+              [string] $Path
+            )
+
+            if (Test-Path $Path) {
+              Write-Host ""
+              Write-Host "===== Last 200 lines of $Path ====="
+              Get-Content -Path $Path -Tail 200 -ErrorAction SilentlyContinue
+              Write-Host "===== End of $Path ====="
+              Write-Host ""
+            }
+          }
+
+          function Invoke-Setup {
+            param(
+              [Parameter(Mandatory = $true)]
+              [string] $Exe,
+
+              [Parameter(Mandatory = $true)]
+              [string] $Arguments,
+
+              [Parameter(Mandatory = $true)]
+              [string] $Log
+            )
+
+            Write-Host "Running:"
+            Write-Host "$Exe $Arguments"
+
+            $process = Start-Process `
+              -FilePath $Exe `
+              -ArgumentList $Arguments `
+              -Wait `
+              -PassThru `
+              -NoNewWindow
+
+            Write-Host "Exit code: $($process.ExitCode)"
+
+            if (@(0, 3010, 1641) -notcontains $process.ExitCode) {
+              Show-LogTail -Path $Log
+              throw "Setup failed with exit code $($process.ExitCode). Log: $Log"
+            }
+          }
+
+          $existingOscdimg = $null
+          if (Test-Path $deploymentTools) {
+            $existingOscdimg = Get-ChildItem `
+              -Path $deploymentTools `
+              -Recurse `
+              -File `
+              -Filter 'oscdimg.exe' `
+              -ErrorAction SilentlyContinue |
+              Select-Object -First 1
+          }
+
+          if ($existingOscdimg) {
+            Write-Host "Deployment Tools already present: $deploymentTools"
+            "deployment_tools=$deploymentTools" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+            exit 0
+          }
+
+          $directLog = Join-Path $env:ADK_LOG_ROOT 'adk-direct-install.log'
+
+          $directArgs = @(
+            '/features OptionId.DeploymentTools',
+            "/installpath `"$env:ADK_INSTALL_ROOT`"",
             '/quiet',
             '/norestart',
-            '/installpath', $installRoot,
-            '/features', 'OptionId.DeploymentTools'
-          )
+            '/ceip off',
+            "/log `"$directLog`""
+          ) -join ' '
 
-          $process = Start-Process `
-            -FilePath $adkSetup `
-            -ArgumentList $arguments `
-            -Wait `
-            -PassThru
+          $directInstallOk = $false
 
-          if (@(0, 3010) -notcontains $process.ExitCode) {
-            throw "ADK installation failed with exit code $($process.ExitCode)."
+          try {
+            Invoke-Setup `
+              -Exe $adkSetup `
+              -Arguments $directArgs `
+              -Log $directLog
+
+            $directInstallOk = $true
+          }
+          catch {
+            Write-Warning "Direct ADK install failed. Trying offline-layout fallback."
+            Write-Warning $_.Exception.Message
           }
 
-          $deploymentTools = Join-Path $installRoot 'Assessment and Deployment Kit\Deployment Tools'
+          if (-not $directInstallOk) {
+            $layoutRoot = Join-Path $env:RUNNER_TEMP 'ADKOffline'
+            $layoutLog = Join-Path $env:ADK_LOG_ROOT 'adk-layout-download.log'
+            $offlineInstallLog = Join-Path $env:ADK_LOG_ROOT 'adk-offline-install.log'
+
+            if (Test-Path $layoutRoot) {
+              Remove-Item -Path $layoutRoot -Recurse -Force
+            }
+
+            New-Item -ItemType Directory -Path $layoutRoot -Force | Out-Null
+
+            $layoutArgs = @(
+              '/quiet',
+              "/layout `"$layoutRoot`"",
+              '/ceip off',
+              "/log `"$layoutLog`""
+            ) -join ' '
+
+            Invoke-Setup `
+              -Exe $adkSetup `
+              -Arguments $layoutArgs `
+              -Log $layoutLog
+
+            $layoutSetup = Join-Path $layoutRoot 'adksetup.exe'
+            if (-not (Test-Path $layoutSetup)) {
+              throw "Offline layout did not contain adksetup.exe: $layoutSetup"
+            }
+
+            $offlineArgs = @(
+              '/features OptionId.DeploymentTools',
+              "/installpath `"$env:ADK_INSTALL_ROOT`"",
+              '/quiet',
+              '/norestart',
+              '/ceip off',
+              "/log `"$offlineInstallLog`""
+            ) -join ' '
+
+            Invoke-Setup `
+              -Exe $layoutSetup `
+              -Arguments $offlineArgs `
+              -Log $offlineInstallLog
+          }
+
           if (-not (Test-Path $deploymentTools)) {
-            throw "Deployment Tools directory not found: $deploymentTools"
+            throw "Deployment Tools directory not found after install: $deploymentTools"
           }
 
-          "install_root=$installRoot" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          $oscdimg = Get-ChildItem `
+            -Path $deploymentTools `
+            -Recurse `
+            -File `
+            -Filter 'oscdimg.exe' `
+            -ErrorAction SilentlyContinue |
+            Select-Object -First 1
+
+          if (-not $oscdimg) {
+            throw "oscdimg.exe not found below: $deploymentTools"
+          }
+
           "deployment_tools=$deploymentTools" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
       - name: Apply ADK servicing patch
-        if: ${{ github.event_name != 'workflow_dispatch' || inputs.apply_adk_patch }}
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.apply_adk_patch }}
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+
           $patchUrl = '${{ steps.adk.outputs.patch_url }}'
+
           if ([string]::IsNullOrWhiteSpace($patchUrl)) {
-            Write-Host "No ADK patch URL configured."
+            Write-Host "No patch URL configured."
             exit 0
           }
 
@@ -134,34 +281,49 @@ jobs:
             -OutFile $patchZip `
             -UseBasicParsing
 
+          if (Test-Path $patchDir) {
+            Remove-Item -Path $patchDir -Recurse -Force
+          }
+
           Expand-Archive `
             -Path $patchZip `
             -DestinationPath $patchDir `
             -Force
 
           $mspFiles = Get-ChildItem -Path $patchDir -Recurse -File -Filter '*.msp'
+
           if (-not $mspFiles) {
             throw "No .msp files found in ADK patch archive."
           }
 
           foreach ($msp in $mspFiles) {
-            $logFile = Join-Path $env:RUNNER_TEMP "msiexec-$($msp.BaseName).log"
+            $logFile = Join-Path $env:ADK_LOG_ROOT "msiexec-$($msp.BaseName).log"
 
             $arguments = @(
               '/qn',
               '/norestart',
-              '/p', $msp.FullName,
-              '/l*v', $logFile
-            )
+              "/p `"$($msp.FullName)`"",
+              "/l*v `"$logFile`""
+            ) -join ' '
+
+            Write-Host "Applying patch: $($msp.Name)"
 
             $process = Start-Process `
               -FilePath 'msiexec.exe' `
               -ArgumentList $arguments `
               -Wait `
-              -PassThru
+              -PassThru `
+              -NoNewWindow
 
-            if (@(0, 3010, 1641) -notcontains $process.ExitCode) {
-              throw "MSP patch failed: $($msp.FullName), exit code $($process.ExitCode). See log: $logFile"
+            Write-Host "Exit code: $($process.ExitCode)"
+
+            # 1642 = patch not applicable to installed subset; acceptable when only Deployment Tools are installed.
+            if (@(0, 3010, 1641, 1642) -notcontains $process.ExitCode) {
+              if (Test-Path $logFile) {
+                Get-Content -Path $logFile -Tail 200 -ErrorAction SilentlyContinue
+              }
+
+              throw "MSP patch failed: $($msp.FullName), exit code $($process.ExitCode)"
             }
           }
 
@@ -169,8 +331,18 @@ jobs:
         id: collect
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
+
           $deploymentTools = '${{ steps.install.outputs.deployment_tools }}'
-          $outRoot = Join-Path $env:GITHUB_WORKSPACE 'oscdimg-artifact'
+          $outRoot = $env:ARTIFACT_ROOT
+
+          if ([string]::IsNullOrWhiteSpace($deploymentTools)) {
+            throw "deployment_tools output is empty."
+          }
+
+          if (-not (Test-Path $deploymentTools)) {
+            throw "Deployment Tools path does not exist: $deploymentTools"
+          }
 
           if (Test-Path $outRoot) {
             Remove-Item -Path $outRoot -Recurse -Force
@@ -188,7 +360,8 @@ jobs:
           $platformNames = @(
             'amd64',
             'x86',
-            'arm64'
+            'arm64',
+            'arm'
           )
 
           $foundFiles = Get-ChildItem -Path $deploymentTools -Recurse -File |
@@ -201,14 +374,15 @@ jobs:
           $manifestFiles = @()
 
           foreach ($file in $foundFiles) {
-            $parts = $file.FullName -split '[\\/]'
+            $relativeSource = $file.FullName.Substring($deploymentTools.Length).TrimStart('\', '/')
+            $parts = $relativeSource -split '[\\/]'
 
             $platform = $parts |
               Where-Object { $platformNames -contains $_.ToLowerInvariant() } |
               Select-Object -First 1
 
             if ([string]::IsNullOrWhiteSpace($platform)) {
-              $platform = 'unknown'
+              $platform = 'common'
             }
 
             $platform = $platform.ToLowerInvariant()
@@ -232,7 +406,7 @@ jobs:
           }
 
           foreach ($required in @('oscdimg.exe', 'etfsboot.com', 'efisys.bin')) {
-            $exists = Get-ChildItem -Path $outRoot -Recurse -File -Filter $required
+            $exists = Get-ChildItem -Path $outRoot -Recurse -File -Filter $required -ErrorAction SilentlyContinue
             if (-not $exists) {
               throw "Required file missing in artifact: $required"
             }
@@ -246,15 +420,15 @@ jobs:
             .\amd64\oscdimg.exe -m -o -u2 -udfver102 -bootdata:2#p0,e,b.\amd64\etfsboot.com#pEF,e,b.\amd64\efisys.bin C:\iso-root C:\out\custom.iso
 
           Files:
-            oscdimg.exe       ISO creation tool
-            etfsboot.com      BIOS / El Torito boot image
-            efisys.bin        UEFI boot image
-            efisys_noprompt.bin optional UEFI boot image without "press any key" prompt, if present
+            oscdimg.exe          ISO creation tool
+            etfsboot.com         BIOS / El Torito boot image
+            efisys.bin           UEFI boot image
+            efisys_noprompt.bin  Optional UEFI boot image without prompt, if present
 
           Notes:
-            - This artifact is intended for internal build/release use.
             - Check Microsoft licensing before redistributing these binaries publicly.
-            - Use the platform folder matching your target/tooling setup.
+            - For GitHub Actions-internal use, prefer keeping this as a workflow artifact.
+            - Use the folder matching the tool architecture you need: amd64, x86, arm64, if present.
           "@
 
           Set-Content `
@@ -271,6 +445,7 @@ jobs:
             runner_image_os   = $env:ImageOS
             runner_image_ver  = $env:ImageVersion
             adk_label         = '${{ steps.adk.outputs.label }}'
+            deployment_tools  = $deploymentTools
             files             = $manifestFiles
           }
 
@@ -279,6 +454,7 @@ jobs:
             Set-Content -Path (Join-Path $outRoot 'manifest.json') -Encoding UTF8
 
           Push-Location $outRoot
+
           Get-ChildItem -Path . -Recurse -File |
             Where-Object { $_.Name -ne 'SHA256SUMS.txt' } |
             Sort-Object FullName |
@@ -288,6 +464,7 @@ jobs:
               '{0}  {1}' -f $hash.Hash.ToLowerInvariant(), $relative
             } |
             Set-Content -Path (Join-Path $outRoot 'SHA256SUMS.txt') -Encoding ASCII
+
           Pop-Location
 
           Get-ChildItem -Path $outRoot -Recurse -File |
@@ -297,10 +474,20 @@ jobs:
           "artifact_path=$outRoot" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
       - name: Upload oscdimg artifact
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v4
         with:
           name: oscdimg-${{ steps.adk.outputs.label }}-${{ matrix.runner }}
           path: ${{ steps.collect.outputs.artifact_path }}
           if-no-files-found: error
           retention-days: 30
+          overwrite: true
+
+      - name: Upload ADK logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: adk-logs-${{ steps.adk.outputs.label }}-${{ matrix.runner }}
+          path: ${{ env.ADK_LOG_ROOT }}
+          if-no-files-found: ignore
+          retention-days: 14
           overwrite: true
