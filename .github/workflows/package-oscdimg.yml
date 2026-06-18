@@ -489,7 +489,7 @@ jobs:
           "artifact_path=$outRoot" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
       - name: Upload oscdimg artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v5
         with:
           name: oscdimg-${{ steps.adk.outputs.label }}-${{ matrix.runner }}
           path: ${{ steps.collect.outputs.artifact_path }}
@@ -499,7 +499,7 @@ jobs:
 
       - name: Upload ADK logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v5
         with:
           name: adk-logs-${{ steps.adk.outputs.label }}-${{ matrix.runner }}
           path: ${{ env.ADK_LOG_ROOT }}
